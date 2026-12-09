@@ -1,16 +1,21 @@
 import { PROD_JJ_CONFIG } from "./config";
 import { shellQuote } from "./exec";
+import { REMOTE_BOOKMARK_SURVIVES_PUSH } from "./revset";
 import type { PullRequest } from "./schema";
 
 export function closestBookmarkBeforeChangeRevset(change: string): string {
   return `closest_bookmark(${change}-)`;
 }
 
+// Lists the bookmarks on a commit as GitHub will see them after jj-pr pushes:
+// local bookmarks, plus remote bookmarks no local bookmark supersedes. A
+// stale remote position (local moved elsewhere, not yet pushed) is skipped,
+// so its name can't bind a PR to the wrong commit.
 export function jjLogBookmarksCommand(
   revset: string,
   configFile: string = PROD_JJ_CONFIG,
 ): string {
-  return `jj --config-file ${configFile} log -r ${shellQuote(revset)} --no-graph -T 'bookmarks.map(|b| b.name() ++ if(b.remote(), "@" ++ b.remote(), "")).join("\\n") ++ "\\n"'`;
+  return `jj --config-file ${configFile} log -r ${shellQuote(revset)} --no-graph -T 'bookmarks.filter(|b| !b.remote() || ${REMOTE_BOOKMARK_SURVIVES_PUSH}).map(|b| b.name() ++ if(b.remote(), "@" ++ b.remote(), "")).join("\\n") ++ "\\n"'`;
 }
 
 // One entry per change in the stack, oldest first, answering: which

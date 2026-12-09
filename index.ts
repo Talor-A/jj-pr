@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import { stdin, stdout } from "node:process";
 import { createInterface } from "node:readline/promises";
-import { constructRevset } from "./lib/revset";
+import {
+  constructRevset,
+  STALE_BOOKMARK_COMMIT_TEMPLATE,
+} from "./lib/revset";
 import ora, { type Ora } from "ora";
 import {
   combineStdoutAndStderr,
@@ -1017,7 +1020,19 @@ async function constructRevsetForRevision(revision: string): Promise<string> {
     return "";
   }
 
-  return revisions.map(constructRevset).join(" | ");
+  // Staleness is a property of the commit, not of the revision being
+  // expanded, so one query over every revision's stack serves them all.
+  const staleCommits = await jjStdoutLines(
+    `log --no-graph -r ${shellQuote(
+      revisions
+        .map((revision) => `bookmark_heads_in_stack(${revision})`)
+        .join(" | "),
+    )} -T ${shellQuote(STALE_BOOKMARK_COMMIT_TEMPLATE)}`,
+  );
+
+  return revisions
+    .map((revision) => constructRevset(revision, staleCommits))
+    .join(" | ");
 }
 
 export async function main(spinner: Ora, args: CliArgs) {

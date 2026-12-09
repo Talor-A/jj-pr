@@ -1336,18 +1336,22 @@ describe("main", () => {
     ]);
   }, 15000);
 
-  test("keeps a remote-only bookmark with a PR as a stack rung when pushing a new bookmark", async () => {
-    const { repo } = await setupTempJjRepo();
+  // Current behavior, not a goal: jj's default immutable_heads() includes
+  // untracked_remote_bookmarks(), so a fetched, untracked teammate branch is
+  // immutable and drops out of the stack (`& mutable()`). The new PR is based
+  // on main and its diff includes the teammate's commits. Tracking the branch
+  // first is the supported path ("creates a PR based on another user's
+  // tracked branch with an existing PR").
+  test("bases a PR on trunk when its parent is a fetched, untracked branch with a PR", async () => {
+    const { origin, repo } = await setupTempJjRepo();
     const jj = new JJ(repo);
     await setupMainBranch(repo);
 
-    await writeFile(join(repo, "shared.txt"), "shared\n");
-    await jj.describe("@", "shared feature");
-    await jj.bookmark_create("@", "shared/feature");
-    await jj.git_push_bookmark("shared/feature");
-    await jj.exec("bookmark delete shared/feature");
-
-    await jj.new();
+    // A collaborator's branch, fetched: jj-pr's repo has shared-feature@origin
+    // untracked and no local bookmark.
+    await createGitBranchWithDifferentCommitter(origin, "shared-feature");
+    await jj.git_fetch();
+    await jj.new("shared-feature@origin");
     await writeFile(join(repo, "top-feature.txt"), "top\n");
     await jj.describe("@", "top feature");
     await jj.new();
@@ -1357,7 +1361,7 @@ describe("main", () => {
       prs: [
         {
           number: 1,
-          head: "shared/feature",
+          head: "shared-feature",
           title: "shared feature",
           baseRefName: "main",
           body: "shared body",
@@ -1391,18 +1395,16 @@ describe("main", () => {
     const stackBody =
       "## PR Stack\n" +
       "- https://github.com/example/repo/pull/2\n" +
-      "- ...\n" +
-      "- https://github.com/example/repo/pull/1\n" +
       "- `main`\n";
 
     const ghState = JSON.parse(await readFile(statePath, "utf8"));
     expect(ghState.prs).toEqual([
       {
         number: 1,
-        head: "shared/feature",
+        head: "shared-feature",
         title: "shared feature",
         baseRefName: "main",
-        body: `shared body\n\n${stackBody}`,
+        body: "shared body",
       },
       {
         number: 2,
@@ -1909,6 +1911,165 @@ describe("main", () => {
     const ghState = JSON.parse(await readFile(statePath, "utf8"));
     expect(ghState.prs).toEqual([]);
   }, 15000);
+
+  // Before jj-pr pushes, a tracked bookmark's local and remote positions can
+  // differ. The plan must describe the graph after the push: `jj git push -r`
+  // moves tracked bookmarks to their local position and never pushes a
+  // deletion, so a remote position counts only when no local bookmark
+  // supersedes it.
+  describe("bookmark positions not yet pushed", () => {
+    const pull = (n: number) => `https://github.com/example/repo/pull/${n}`;
+    const stackSection = (...numbers: number[]) =>
+      `## PR Stack\n${numbers.map((n) => `- ${pull(n)}\n`).join("")}- \`main\`\n`;
+
+    async function changeId(jj: JJ, revset: string): Promise<string> {
+      return (await jj.log(revset, "change_id")).trim();
+    }
+
+    // a -> b -> c, each pushed with an open PR (1, 2, 3) based on the one
+    // below it; @ is a fresh empty change on top of c.
+    async function pushedStack() {
+      const { repo } = await setupTempJjRepo();
+      const jj = new JJ(repo);
+      await setupMainBranch(repo);
+      for (const name of ["a", "b", "c"]) {
+        await writeFile(join(repo, `${name}.txt`), `${name}\n`);
+        await jj.describe("@", `feature ${name}`);
+        await jj.bookmark_create("@", `test/jj/${name}`);
+        await jj.git_push_bookmark(`test/jj/${name}`);
+        await jj.new();
+      }
+      const prs = ["a", "b", "c"].map((name, i) => ({
+        number: i + 1,
+        head: `test/jj/${name}`,
+        title: `feature ${name}`,
+        baseRefName: i === 0 ? "main" : `test/jj/${"ab"[i - 1]}`,
+        body: `${name} body`,
+      }));
+      return { repo, jj, prs };
+    }
+
+    async function runJjPr(repo: string, ghState: object) {
+      const { binDir, statePath } = await setupFakeGh(ghState);
+      const proc = Bun.spawn(
+        ["sh", "-c", 'yes "" | "$BUN_EXE" "$JJ_PR_INDEX"'],
+        {
+          cwd: repo,
+          env: {
+            ...process.env,
+            BUN_EXE: bun,
+            FAKE_GH_STATE: statePath,
+            JJ_PR_INDEX: pathToIndexFile,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
+      const prs: { number: number; head: string; baseRefName: string; body: string }[] =
+        JSON.parse(await readFile(statePath, "utf8")).prs;
+      return { stdout, prs };
+    }
+
+    test("regression: a bookmark moved forward appears once in the PR stack", async () => {
+      const { repo, jj, prs } = await pushedStack();
+      // Review feedback on top of c, then `jj tug`: test/jj/c moves forward,
+      // test/jj/c@origin stays on the old commit.
+      await writeFile(join(repo, "c.txt"), "c, with review feedback\n");
+      await jj.describe("@", "review feedback for c");
+      await jj.exec("bookmark move test/jj/c --to @");
+      await jj.new();
+
+      const result = await runJjPr(repo, { nextNumber: 4, prs });
+
+      const section = stackSection(3, 2, 1);
+      expect(result.stdout).toContain(section);
+      for (const pr of result.prs) expect(pr.body).toEndWith(section);
+      expect(result.prs.map((pr) => pr.baseRefName)).toEqual([
+        "main",
+        "test/jj/a",
+        "test/jj/b",
+      ]);
+    }, 15000);
+
+    test("a bookmark moved backward leaves its old commit to a new PR", async () => {
+      const { repo, jj, prs } = await pushedStack();
+      // c gains a second commit and the bookmark is pushed there, then moved
+      // back: the old remote position is now unbookmarked work on top of c.
+      await writeFile(join(repo, "c2.txt"), "c2\n");
+      await jj.describe("@", "follow-up to c");
+      await jj.exec("bookmark move test/jj/c --to @");
+      await jj.git_push_bookmark("test/jj/c");
+      await jj.exec("bookmark move test/jj/c --to @- --allow-backwards");
+      await jj.new();
+
+      const result = await runJjPr(repo, { nextNumber: 4, prs });
+
+      const section = stackSection(4, 3, 2, 1);
+      expect(result.stdout).toContain(section);
+      for (const pr of result.prs) expect(pr.body).toEndWith(section);
+      expect(result.prs.map((pr) => [pr.number, pr.baseRefName])).toEqual([
+        [1, "main"],
+        [2, "test/jj/a"],
+        [3, "test/jj/b"],
+        [4, "test/jj/c"],
+      ]);
+    }, 15000);
+
+    test("a bookmark moved sideways appears once while its old commit is still visible", async () => {
+      const { repo, jj, prs } = await pushedStack();
+      // A replacement for c beside the original; the original stays visible.
+      const b = await changeId(jj, 'description(exact:"feature b\n")');
+      await jj.exec(`new ${b}`);
+      await writeFile(join(repo, "c.txt"), "c, rewritten\n");
+      await jj.describe("@", "feature c, take two");
+      await jj.exec("bookmark move test/jj/c --to @ --allow-backwards");
+      await jj.new();
+      expect(await jj.log('description(exact:"feature c\n")', "change_id")).not.toBe("");
+
+      const result = await runJjPr(repo, { nextNumber: 4, prs });
+
+      const section = stackSection(3, 2, 1);
+      expect(result.stdout).toContain(section);
+      for (const pr of result.prs) expect(pr.body).toEndWith(section);
+      expect(result.prs.map((pr) => pr.baseRefName)).toEqual([
+        "main",
+        "test/jj/a",
+        "test/jj/b",
+      ]);
+    }, 15000);
+
+    // Current behavior, not a goal: the deleted bookmark's PR stays in the
+    // stack, but base selection only considers local bookmarks, so the PR
+    // above it is retargeted past it (c: b -> a) and the section splits.
+    test("a locally deleted bookmark with an open PR stays in the stack, but loses its child", async () => {
+      const { jj, repo, prs } = await pushedStack();
+      // The deletion is never pushed by jj-pr, so the branch and its PR stay
+      // on GitHub.
+      await jj.exec("bookmark delete test/jj/b");
+
+      const result = await runJjPr(repo, { nextNumber: 4, prs });
+
+      expect(result.stdout).toContain(
+        "update these PR base branches:\n3 test/jj/a (from test/jj/b)",
+      );
+      const section =
+        `## PR Stack\n- ${pull(3)}\n- ...\n- ${pull(2)}\n- ...\n- ${pull(1)}\n- \`main\`\n`;
+      expect(result.stdout).toContain(section);
+      for (const pr of result.prs) expect(pr.body).toEndWith(section);
+      expect(result.prs.map((pr) => pr.baseRefName)).toEqual([
+        "main",
+        "test/jj/a",
+        "test/jj/a",
+      ]);
+    }, 15000);
+  });
 
   test("exits cleanly if no stack", async () => {
     const { repo } = await setupTempJjRepo();
