@@ -63,3 +63,30 @@ function parseVerb(bookmark: string, verb: string, raw: string): PushMove {
 
   return { bookmark, kind: "unknown", raw };
 }
+
+// A push plan keeps jj's original preview as a fallback for output from a
+// future jj version that we cannot yet summarize. Recognized bookmark moves
+// are rendered from the structured records below instead.
+export interface PushPlan {
+  raw: string;
+  moves: PushMove[];
+}
+
+const DRY_RUN_DISCLAIMER = "Dry-run requested, not pushing.";
+
+// Turns `jj git push --dry-run` output into a push plan, or null when there
+// is nothing to push. jj's wording for "nothing to push" changed across
+// versions:
+//   jj 0.47: "Nothing changed."
+//   jj 0.48: only the "Dry-run requested, not pushing." disclaimer
+// Dropping the disclaimer line first handles both: whatever remains is
+// either empty, jj's "Nothing changed.", or the changes to push.
+export function parseDryRunPush(output: string): PushPlan | null {
+  const raw = output
+    .split("\n")
+    .filter((line) => line.trim() !== DRY_RUN_DISCLAIMER)
+    .join("\n")
+    .trim();
+  if (raw === "" || raw.endsWith("Nothing changed.")) return null;
+  return { raw, moves: parsePushPreview(raw) };
+}
