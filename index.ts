@@ -29,7 +29,7 @@ import {
   type ResolvedBookmark,
   type StackEntry,
 } from "./lib/pr-stack";
-import { parsePushPreview, type PushMove } from "./lib/push-plan";
+import { parseDryRunPush, type PushPlan } from "./lib/push-plan";
 import {
   JJLogItemJsonSchema,
   PrStateSchema,
@@ -208,17 +208,9 @@ function sanitizeBookmarkDescription(
   return slug || fallback;
 }
 
-// A push plan keeps jj's original preview as a fallback for output from a
-// future jj version that we cannot yet summarize. Recognized bookmark moves
-// are rendered from the structured records below instead.
-interface PushPlan {
-  raw: string;
-  moves: PushMove[];
-}
-
 // Gather half: read-only. Returns the push plan, or null when jj reports
 // nothing to push. When an operation is provided, previews the exact staged
-// repository state. Strips jj's dry-run disclaimer line from `raw`.
+// repository state.
 async function planPush(
   revset: string,
   operation?: string,
@@ -229,11 +221,8 @@ async function planPush(
   const output = await jj(
     `${atOperation}git push --dry-run -r ${shellQuote(revset)}`,
   )
-    .then(combineStdoutAndStderr)
-    .then((s) => s.trim());
-  if (output.endsWith("Nothing changed.")) return null;
-  const raw = output.replace("\nDry-run requested, not pushing.", "");
-  return { raw, moves: parsePushPreview(raw) };
+    .then(combineStdoutAndStderr);
+  return parseDryRunPush(output);
 }
 
 // Gather half: read-only. `jj git push -r` only pushes bookmarks that already

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parsePushPreview, type PushMove } from "./push-plan";
+import { parseDryRunPush, parsePushPreview, type PushMove } from "./push-plan";
 
 // Fixture captured from a real `jj git push --dry-run` (jj 0.41).
 const MULTI_BOOKMARK_PREVIEW = `Changes to push to origin:
@@ -118,5 +118,40 @@ describe("parsePushPreview", () => {
         "Changes to push to origin:\nDry-run requested, not pushing.",
       ),
     ).toEqual([]);
+  });
+});
+
+describe("parseDryRunPush", () => {
+  test("jj 0.47: nothing to push ends with Nothing changed.", () => {
+    expect(parseDryRunPush("Nothing changed.\n")).toBeNull();
+  });
+
+  test("jj 0.47: a warning before Nothing changed. is still nothing to push", () => {
+    expect(
+      parseDryRunPush(
+        "Warning: No bookmarks/tags point to the specified revisions: main..@\nNothing changed.\n",
+      ),
+    ).toBeNull();
+  });
+
+  // Captured from jj 0.48.0: with nothing to push, the dry run prints only
+  // the disclaimer. Treating it as a plan made jj-pr stop at its
+  // confirmation prompt with nothing to confirm.
+  test("jj 0.48: only the dry-run disclaimer is nothing to push", () => {
+    expect(parseDryRunPush("Dry-run requested, not pushing.\n")).toBeNull();
+  });
+
+  test("changes to push become a plan without the disclaimer", () => {
+    const plan = parseDryRunPush(`${MULTI_BOOKMARK_PREVIEW}\n`);
+    expect(plan?.raw).toBe(
+      MULTI_BOOKMARK_PREVIEW.replace("\nDry-run requested, not pushing.", ""),
+    );
+    expect(plan?.moves.map((move) => move.kind)).toEqual([
+      "new",
+      "forward",
+      "sideways",
+      "backward",
+      "delete",
+    ]);
   });
 });
