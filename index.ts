@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { stdin, stdout } from "node:process";
-import { createInterface } from "node:readline/promises";
+import { createInterface } from "node:readline";
 import { constructRevset } from "./lib/revset";
 import ora, { type Ora } from "ora";
 import {
@@ -87,9 +87,27 @@ async function confirm(
   /** @default true */
   acceptEmpty: boolean = true,
 ): Promise<boolean> {
-  const rl = createInterface({ input: stdin, output: stdout });
-  const reply = await rl.question(`${message} `);
-  rl.close();
+  // Uses the callback API so that end of input settles the prompt. Under Bun,
+  // the promise from readline/promises' question() never settles when stdin
+  // hits EOF (e.g. stdin is /dev/null), and the process spins at full CPU
+  // instead of exiting.
+  const reply = await new Promise<string | null>((resolve) => {
+    const rl = createInterface({ input: stdin, output: stdout });
+    let answered = false;
+    rl.on("close", () => {
+      if (!answered) resolve(null);
+    });
+    rl.question(`${message} `, (answer) => {
+      answered = true;
+      rl.close();
+      resolve(answer);
+    });
+  });
+  if (reply === null) {
+    // No answer is coming. Never treat that as consent.
+    console.log("\nstdin closed before a reply; pass --yes to confirm non-interactively.");
+    return false;
+  }
   if (reply === "") return acceptEmpty;
   return /^[Yy]/.test(reply);
 }

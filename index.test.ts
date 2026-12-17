@@ -919,6 +919,46 @@ describe("main", () => {
     ]);
   }, 15000);
 
+  test("regression: closed stdin declines the confirmation and exits", async () => {
+    const { repo } = await setupTempJjRepo();
+    const jj = new JJ(repo);
+    await setupMainBranch(repo);
+
+    await writeFile(join(repo, "feature.txt"), "feature\n");
+    await jj.describe("@", "feature");
+    await jj.new();
+
+    const { binDir, statePath } = await setupFakeGh();
+    const proc = Bun.spawn([bun, pathToIndexFile], {
+      cwd: repo,
+      env: {
+        ...process.env,
+        FAKE_GH_STATE: statePath,
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    // Before the fix, the prompt never settled and the child outlived the
+    // test, spinning at full CPU. Kill it if it hangs so it can't leak.
+    const killTimer = setTimeout(() => proc.kill(), 10000);
+
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]).finally(() => clearTimeout(killTimer));
+
+    expect(exitCode, `${stdout}\n${stderr}`).toBe(1);
+    expect(stdout).toContain("apply these changes?");
+    expect(stdout).toContain("pass --yes to confirm non-interactively");
+    expect(stdout).toContain("Aborted.");
+
+    const ghState = JSON.parse(await readFile(statePath, "utf8"));
+    expect(ghState.prs).toEqual([]);
+  }, 15000);
+
   test("regression: approving a new bookmark also approves creating its PR", async () => {
     const { repo } = await setupTempJjRepo();
     const jj = new JJ(repo);
