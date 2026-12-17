@@ -29,7 +29,7 @@ import {
   type ResolvedBookmark,
   type StackEntry,
 } from "./lib/pr-stack";
-import { parsePushPreview, type PushMove } from "./lib/push-plan";
+import { parseDryRunPush, type PushPlan } from "./lib/push-plan";
 import {
   JJLogItemJsonSchema,
   PrStateSchema,
@@ -192,33 +192,25 @@ async function preferredBookmarkHead(change: string): Promise<{
   return { head: bookmarkHeads.find((head) => localHeads.includes(head)) };
 }
 
-function sanitizeBookmarkDescription(
+function descriptionToBookmarkName(
   description: string,
   fallback: string,
 ): string {
-  // Only the summary line belongs in a bookmark name; stripping the newlines
-  // out of a multi-line description would glue the body onto it.
+  // take the first line
   const slug = (description.split(/\r?\n/)[0] || fallback)
+    // strip spaces for -
     .replace(/ /g, "-")
+    // strip non-alphanumeric characters for -
     .replace(/[^a-zA-Z0-9_-]/g, "")
+    // collapse multiple - into a single -
     .replace(/--+/g, "-")
     .slice(0, 50)
+    // remove trailing -
     .replace(/-+$/g, "");
 
   return slug || fallback;
 }
 
-// A push plan keeps jj's original preview as a fallback for output from a
-// future jj version that we cannot yet summarize. Recognized bookmark moves
-// are rendered from the structured records below instead.
-interface PushPlan {
-  raw: string;
-  moves: PushMove[];
-}
-
-// Gather half: read-only. Returns the push plan, or null when jj reports
-// nothing to push. When an operation is provided, previews the exact staged
-// repository state. Strips jj's dry-run disclaimer line from `raw`.
 async function planPush(
   revset: string,
   operation?: string,
@@ -229,21 +221,22 @@ async function planPush(
   const output = await jj(
     `${atOperation}git push --dry-run -r ${shellQuote(revset)}`,
   )
-    .then(combineStdoutAndStderr)
-    .then((s) => s.trim());
-  if (output.endsWith("Nothing changed.")) return null;
-  const raw = output.replace("\nDry-run requested, not pushing.", "");
-  return { raw, moves: parsePushPreview(raw) };
+    .then(combineStdoutAndStderr);
+  return parseDryRunPush(output);
 }
 
-// Gather half: read-only. `jj git push -r` only pushes bookmarks that already
-// track the remote; a bookmark the user created locally and never pushed is
-// skipped with a warning ("Refusing to create new remote bookmark ...") that
-// still ends in "Nothing changed.", so planPush sees nothing to push and the
-// later `gh pr create` fails with "Head ref must be a branch". Returns the
-// subset of `names` that exist as local bookmarks but track no real remote
-// (the `git` pseudo-remote doesn't count); those need an explicit
-// `git push --bookmark`, which is allowed to create the remote ref.
+/**
+ * Returns the subset of bookmarks that exist as local bookmarks not tracking
+ * a remote.
+ *
+ * `jj git push -r` only pushes bookmarks that already track the remote.
+ * Bookmarks that only exist locally are skipped with a warning
+ * ("Refusing to create new remote bookmark ..."). Those need an explicit
+ * `jj git push --bookmark`.
+ *
+ * @param revset The revset to check for untracked bookmarks.
+ * @param names The list of bookmark names to check.
+ */
 async function untrackedLocalBookmarks(
   revset: string,
   names: string[],
@@ -346,7 +339,7 @@ async function resolveBookmarks(
       kind: "planned",
       change,
       headBookmark: uniqueBookmarkName(
-        `${bookmarkPrefix}${sanitizeBookmarkDescription(item.description, item.change_id)}`,
+        `${bookmarkPrefix}${descriptionToBookmarkName(item.description, item.change_id)}`,
         taken,
       ),
     };
@@ -862,7 +855,7 @@ async function stageRebases(
     const sourceRevset = `${source.headRefOid}+ & mutable()`;
     const result = await jj(
       `${atOperation}rebase -s ${shellQuote(sourceRevset)} ` +
-        "-d 'trunk()' --no-integrate-operation",
+      "-d 'trunk()' --no-integrate-operation",
     );
     const nextOperation = parseUnintegratedOperationId(result.stderr);
     if (nextOperation !== undefined) {
@@ -1183,7 +1176,7 @@ export async function main(spinner: Ora, args: CliArgs) {
     for (const { plan: blocked, stack } of plan.nativeStackBaseUpdateBlockers) {
       console.error(
         `  PR #${blocked.existingPr.number}: ${blocked.existingPr.baseRefName} -> ${blocked.baseBranch}; ` +
-          `stack #${stack.number}, position ${stack.position} of ${stack.size}`,
+        `stack #${stack.number}, position ${stack.position} of ${stack.size}`,
       );
     }
     console.error(
